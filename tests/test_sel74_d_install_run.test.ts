@@ -413,23 +413,35 @@ test("D22: install-desktop.ps1 (none found): registers the marketplace in the te
 });
 
 // ---------------------------------------------------------------------------
-// install.ps1 (Windows only) — the official Claude Code installer must not leak into the install (bridge-ci1 같은 버그)
+// install.ps1 (Windows only) — the official Claude Code installer must not leak into the install (pes-bridge's install.ps1 had the same bug)
 // claude.ai/install.ps1 starts with Set-StrictMode -Version Latest · $ErrorActionPreference = "Stop" and ends a failure with `exit`.
 // Run in the same scope (irm | iex) those stay on for the rest of the install and in the user's window, and its `exit` ends the window.
 // The fake installer here does the same (and puts a fake claude.cmd on PATH, as a real install would). It never runs the real one:
-//   Invoke-RestMethod is shadowed by a function that returns the fake text (the old same-scope way), and
-//   PES_INSTALL_CLAUDE_INSTALLER (honoured only with PES_INSTALL_MIRROR) names the fake file (the child-PowerShell way).
+//   Invoke-RestMethod is shadowed by a function that returns the fake text (catches the old same-scope way), and
+//   PES_INSTALL_CLAUDE_INSTALLER (honoured only with PES_INSTALL_MIRROR) swaps only the download: install.ps1 still starts the same child
+//   PowerShell with the same -Command text a user gets, with `Get-Content -Raw <fake>` where `irm https://claude.ai/install.ps1` stands.
+// The fake says how it was run (VIA=iex: Invoke-Expression in that child, not a -File) and the child's TLS setting.
 
-function fake_claude_installer(s: Scene, exit_code: number): string {
+/** what the fake installer does: install a claude.cmd, end with `exit <n>`, or fail the way the official installer's last lines do
+ *  (Write-Error under $ErrorActionPreference = "Stop", then `exit <n>` — the Write-Error already ends it, so a child -Command ends with 1) */
+type FakeOutcome = { installs: true } | { exit: number } | { official_failure: number };
+
+function fake_claude_installer(s: Scene, outcome: FakeOutcome): string {
   const file = join(s.home, "fake-claude-installer.ps1");
   const claude_cmd = ["@echo off", 'echo claude %* >> "%PES_TEST_LOG_DIR%\\claude.log"', 'if "%1"=="--version" echo 2.0.0 Claude Code', 'if "%1 %2"=="plugin list" echo pes@pes-local 0.15.6', "exit /b 0"];
+  const end =
+    "installs" in outcome
+      ? [`Set-Content -Path (Join-Path $env:PES_TEST_FAKE_BIN "claude.cmd") -Encoding ascii -Value @(${claude_cmd.map((l) => `'${l.replace(/'/g, "''")}'`).join(", ")})`]
+      : "exit" in outcome
+        ? [`exit ${outcome.exit}`]
+        : [`$installExitCode = ${outcome.official_failure}`, 'Write-Error "Installation failed (exit code $installExitCode)"', "exit $installExitCode"];
   const lines = [
+    'param($Target = "latest")',
     "Set-StrictMode -Version Latest",
     '$ErrorActionPreference = "Stop"',
-    'Write-Output "FAKE-INSTALLER start"',
-    exit_code === 0
-      ? `Set-Content -Path (Join-Path $env:PES_TEST_FAKE_BIN "claude.cmd") -Encoding ascii -Value @(${claude_cmd.map((l) => `'${l.replace(/'/g, "''")}'`).join(", ")})`
-      : `exit ${exit_code}`,
+    "$via = if (Get-Variable PSCommandPath -ValueOnly -ErrorAction SilentlyContinue) { 'file' } else { 'iex' }",
+    'Write-Output ("FAKE-INSTALLER start VIA=" + $via + " TLS=" + [Net.ServicePointManager]::SecurityProtocol)',
+    ...end,
     'Write-Output "FAKE-INSTALLER done"',
   ];
   writeFileSync(file, lines.join("\r\n") + "\r\n", "ascii");
@@ -458,7 +470,8 @@ function run_readme_way(s: Scene, installer: string): Ran {
 test("D23: install.ps1 (Windows, no claude) — a strict official installer does not leak: install finishes and the window is left with Continue, strict mode off", { skip: PS_ONLY, timeout: 900_000 }, async () => {
   const s = await scene("pes-sel74-d23-", "real", { claude: false });
   try {
-    const ran = run_readme_way(s, fake_claude_installer(s, 0));
+    const ran = run_readme_way(s, fake_claude_installer(s, { installs: true }));
+    assert.match(ran.out, /FAKE-INSTALLER start VIA=iex TLS=Tls12/, `the user's child -Command path ran the installer text, TLS 1.2 set in the child\n${ran.out}`);
     assert.match(ran.out, /FAKE-INSTALLER done/, ran.out);
     assert_installed(s, ran, "install with the strict installer");
     assert.match(ran.out, /AFTER EAP=Continue/, ran.out);
@@ -468,14 +481,30 @@ test("D23: install.ps1 (Windows, no claude) — a strict official installer does
   }
 });
 
-test("D24: install.ps1 (Windows, no claude) — an official installer that fails with `exit 7` does not close the window: PES says the exit code and stops on its own", { skip: PS_ONLY, timeout: 900_000 }, async () => {
+test("D24: install.ps1 (Windows, no claude) — an official installer that fails with `exit 7` does not close the window: PES says the exit code once and stops on its own", { skip: PS_ONLY, timeout: 900_000 }, async () => {
   const s = await scene("pes-sel74-d24-", "real", { claude: false });
   try {
-    const ran = run_readme_way(s, fake_claude_installer(s, 7));
-    assert.match(ran.out, /FAKE-INSTALLER start/, ran.out);
+    const ran = run_readme_way(s, fake_claude_installer(s, { exit: 7 }));
+    assert.match(ran.out, /FAKE-INSTALLER start VIA=iex/, ran.out);
     assert.match(ran.out, /끝 코드 7/, ran.out);
+    assert.doesNotMatch(ran.out, /claude 를 찾지 못함|새 PowerShell 창에서 다시 실행/, `one message for the failed installer, not a second one that blames the window\n${ran.out}`);
     assert.match(ran.out, /AFTER EAP=Continue/, `the window is still there after the failed install\n${ran.out}`);
     assert.equal(ran.status, 0, ran.out);
+    assert.equal(existsSync(join(s.src, "scripts")), false, "nothing after step 2 ran");
+  } finally {
+    s.cleanup();
+  }
+});
+
+test("D25: install.ps1 (Windows, no claude) — the official installer's own failure (Write-Error under Stop) shows as exit code 1; PES says so and points at the installer's red error", { skip: PS_ONLY, timeout: 900_000 }, async () => {
+  const s = await scene("pes-sel74-d25-", "real", { claude: false });
+  try {
+    const ran = run_readme_way(s, fake_claude_installer(s, { official_failure: 5 }));
+    assert.match(ran.out, /Installation\s+failed\s+\(exit\s+code\s+5\)/, `the installer's own error reaches the window\n${ran.out}`);
+    assert.match(ran.out, /끝 코드 1\b/, ran.out);
+    assert.match(ran.out, /위의 오류/, `PES points at the installer's error above for the cause\n${ran.out}`);
+    assert.doesNotMatch(ran.out, /claude 를 찾지 못함|새 PowerShell 창에서 다시 실행/, ran.out);
+    assert.match(ran.out, /AFTER EAP=Continue/, ran.out);
     assert.equal(existsSync(join(s.src, "scripts")), false, "nothing after step 2 ran");
   } finally {
     s.cleanup();
