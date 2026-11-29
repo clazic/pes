@@ -500,7 +500,7 @@ test("D25: install.ps1 (Windows, no claude) — the official installer's own fai
   const s = await scene("pes-sel74-d25-", "real", { claude: false });
   try {
     const ran = run_readme_way(s, fake_claude_installer(s, { official_failure: 5 }));
-    assert.match(ran.out, /Installation failed \(exit code\s+5\)/, `the installer's own error reaches the window\n${ran.out}`);
+    assert.match(ran.out, /Installation\s+failed\s+\(exit\s+code\s+5\)/, `the installer's own error reaches the window\n${ran.out}`);
     assert.match(ran.out, /끝 코드 1\b/, ran.out);
     assert.match(ran.out, /위의 오류/, `PES points at the installer's error above for the cause\n${ran.out}`);
     assert.doesNotMatch(ran.out, /claude 를 찾지 못함|새 PowerShell 창에서 다시 실행/, ran.out);
